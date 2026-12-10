@@ -1,0 +1,220 @@
+blueprint:
+  name: "Meross MS605 - Presence, Illuminance & Manual Override"
+  description: >
+    Control one light using three presence zones and an illuminance sensor.
+    Presence OR illuminance changes can trigger automatic switching on,
+    provided at least one zone is occupied, illuminance is below the threshold,
+    and manual override is inactive.
+
+    Switching the light off while presence is detected activates the manual
+    override. All zones must remain clear for the independent reset delay
+    before automatic switching on is allowed again.
+
+    The light switches off after all zones have remained clear for the
+    independently configured light-off delay. Increasing illuminance never
+    switches the light off.
+
+    An off transition caused by another automation while presence is active
+    is also treated as a manual override. Use a dedicated light and helper.
+  domain: automation
+  input:
+    presence_zone_1:
+      name: Presence Zone 1
+      selector:
+        entity:
+          domain: binary_sensor
+    presence_zone_2:
+      name: Presence Zone 2
+      selector:
+        entity:
+          domain: binary_sensor
+    presence_zone_3:
+      name: Presence Zone 3
+      selector:
+        entity:
+          domain: binary_sensor
+    illuminance_sensor:
+      name: Illuminance Sensor
+      selector:
+        entity:
+          domain: sensor
+          device_class: illuminance
+    illuminance_threshold:
+      name: Illuminance Threshold
+      description: Automatic switching on requires illuminance below this value.
+      default: 100
+      selector:
+        number:
+          min: 0
+          max: 2000
+          step: 1
+          unit_of_measurement: lx
+          mode: box
+    target_light:
+      name: Target Light
+      selector:
+        entity:
+          domain: light
+    manual_override:
+      name: Manual Override Helper
+      description: Select a dedicated input_boolean helper, initially off.
+      selector:
+        entity:
+          domain: input_boolean
+    light_off_delay:
+      name: Light Off Delay
+      description: Seconds all three zones must stay clear before switching off.
+      default: 30
+      selector:
+        number:
+          min: 0
+          max: 600
+          step: 1
+          unit_of_measurement: s
+          mode: box
+    override_reset_delay:
+      name: Manual Override Reset Delay
+      description: Seconds all three zones must stay clear before unlocking.
+      default: 5
+      selector:
+        number:
+          min: 0
+          max: 600
+          step: 1
+          unit_of_measurement: s
+          mode: box
+
+# Trigger variables are available when template triggers are evaluated.
+trigger_variables:
+  zone_1: !input presence_zone_1
+  zone_2: !input presence_zone_2
+  zone_3: !input presence_zone_3
+
+variables:
+  zone_1: !input presence_zone_1
+  zone_2: !input presence_zone_2
+  zone_3: !input presence_zone_3
+  lux_sensor: !input illuminance_sensor
+  lux_limit: !input illuminance_threshold
+  light_entity: !input target_light
+  override_entity: !input manual_override
+
+triggers:
+  # Presence in any zone can switch on the light.
+  - trigger: state
+    entity_id:
+      - !input presence_zone_1
+      - !input presence_zone_2
+      - !input presence_zone_3
+    to: "on"
+    id: check_on
+
+  # A drop in illuminance while already occupied can switch on the light.
+  - trigger: state
+    entity_id: !input illuminance_sensor
+    id: check_on
+
+  # Optionally re-evaluate if the helper is manually unlocked.
+  - trigger: state
+    entity_id: !input manual_override
+    to: "off"
+    id: check_on
+
+  # Detect switching off while the room is occupied.
+  - trigger: state
+    entity_id: !input target_light
+    from: "on"
+    to: "off"
+    id: light_switched_off
+
+  # Each timer starts only when ALL zones are clear and resets on occupancy.
+  - trigger: template
+    value_template: >
+      {{ is_state(zone_1, 'off') and is_state(zone_2, 'off')
+         and is_state(zone_3, 'off') }}
+    for:
+      seconds: !input light_off_delay
+    id: turn_off
+
+  - trigger: template
+    value_template: >
+      {{ is_state(zone_1, 'off') and is_state(zone_2, 'off')
+         and is_state(zone_3, 'off') }}
+    for:
+      seconds: !input override_reset_delay
+    id: reset_override
+
+conditions: []
+
+actions:
+  - choose:
+      - alias: "Record an off event while occupied"
+        conditions:
+          - condition: trigger
+            id: light_switched_off
+          - condition: template
+            value_template: >
+              {{ is_state(zone_1, 'on') or is_state(zone_2, 'on')
+                 or is_state(zone_3, 'on') }}
+        sequence:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: !input manual_override
+
+      - alias: "Turn off after uninterrupted absence"
+        conditions:
+          - condition: trigger
+            id: turn_off
+          - condition: template
+            value_template: >
+              {{ is_state(zone_1, 'off') and is_state(zone_2, 'off')
+                 and is_state(zone_3, 'off') }}
+          - condition: state
+            entity_id: !input target_light
+            state: "on"
+        sequence:
+          - action: light.turn_off
+            target:
+              entity_id: !input target_light
+
+      - alias: "Release manual override after uninterrupted absence"
+        conditions:
+          - condition: trigger
+            id: reset_override
+          - condition: template
+            value_template: >
+              {{ is_state(zone_1, 'off') and is_state(zone_2, 'off')
+                 and is_state(zone_3, 'off') }}
+          - condition: state
+            entity_id: !input manual_override
+            state: "on"
+        sequence:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: !input manual_override
+
+      - alias: "Turn on when occupied, dark, and not overridden"
+        conditions:
+          - condition: trigger
+            id: check_on
+          - condition: template
+            value_template: >
+              {{ is_state(zone_1, 'on') or is_state(zone_2, 'on')
+                 or is_state(zone_3, 'on') }}
+          - condition: template
+            value_template: >
+              {{ is_number(states(lux_sensor))
+                 and (states(lux_sensor) | float) < (lux_limit | float) }}
+          - condition: state
+            entity_id: !input manual_override
+            state: "off"
+          - condition: state
+            entity_id: !input target_light
+            state: "off"
+        sequence:
+          - action: light.turn_on
+            target:
+              entity_id: !input target_light
+
+mode: queued
+max: 10
